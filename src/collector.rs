@@ -2,11 +2,14 @@
 
 use nvml_wrapper::Nvml;
 use nvml_wrapper::enum_wrappers::device::{Clock, TemperatureSensor};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+const XE_PROC_RESCAN_INTERVAL: Duration = Duration::from_secs(5);
+const XE_FDINFO_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Debug, Default)]
 pub struct MemoryMetrics {
@@ -234,12 +237,220 @@ enum GpuSource {
     },
 }
 
+/// Low-overhead tracker for Intel `xe` DRM client memory.
+/// Avoids opening `/proc/<pid>/fdinfo/<fd>` on non-DRM FDs by pre-checking
+/// `/proc/<pid>/fd/<fd>` symlinks and caching active DRM PIDs between rescans.
+struct XeMemoryTracker {
+    drm_pids: HashSet<u32>,
+    last_proc_scan: Option<Instant>,
+    last_fdinfo_poll: Option<Instant>,
+    cached_used_by_pdev: HashMap<String, u64>,
+    buf: Vec<u8>,
+}
+
+impl XeMemoryTracker {
+    fn new() -> Self {
+        Self {
+            drm_pids: HashSet::new(),
+            last_proc_scan: None,
+            last_fdinfo_poll: None,
+            cached_used_by_pdev: HashMap::new(),
+            buf: Vec::with_capacity(1024),
+        }
+    }
+
+    fn sample(&mut self, window_open: bool) -> &HashMap<String, u64> {
+        let now = Instant::now();
+        let poll_interval = if window_open {
+            XE_FDINFO_POLL_INTERVAL
+        } else {
+            Duration::from_secs(6)
+        };
+
+        if let Some(last) = self.last_fdinfo_poll {
+            if now.duration_since(last) < poll_interval {
+                return &self.cached_used_by_pdev;
+            }
+        }
+        self.last_fdinfo_poll = Some(now);
+
+        let need_full_scan = match self.last_proc_scan {
+            None => true,
+            Some(last) => now.duration_since(last) >= XE_PROC_RESCAN_INTERVAL,
+        };
+
+        if need_full_scan {
+            self.last_proc_scan = Some(now);
+            self.rescan_all_pids();
+        } else {
+            self.poll_cached_pids();
+        }
+
+        &self.cached_used_by_pdev
+    }
+
+    fn rescan_all_pids(&mut self) {
+        self.drm_pids.clear();
+        let mut client_bytes: HashMap<(String, String), u64> = HashMap::new();
+
+        let Ok(proc_entries) = fs::read_dir("/proc") else {
+            return;
+        };
+
+        for proc_entry in proc_entries.flatten() {
+            let pid_os = proc_entry.file_name();
+            let pid_str = pid_os.to_string_lossy();
+            let Ok(pid) = pid_str.parse::<u32>() else {
+                continue;
+            };
+
+            let proc_path = proc_entry.path();
+            if self.scan_pid_drm_fds(&proc_path, pid, &mut client_bytes) {
+                self.drm_pids.insert(pid);
+            }
+        }
+
+        self.commit_client_bytes(client_bytes);
+    }
+
+    fn poll_cached_pids(&mut self) {
+        let mut client_bytes: HashMap<(String, String), u64> = HashMap::new();
+        let mut dead_pids = Vec::new();
+        let pids: Vec<u32> = self.drm_pids.iter().copied().collect();
+
+        for pid in pids {
+            let proc_path = PathBuf::from(format!("/proc/{pid}"));
+            if !proc_path.exists() {
+                dead_pids.push(pid);
+                continue;
+            }
+            if !self.scan_pid_drm_fds(&proc_path, pid, &mut client_bytes) {
+                dead_pids.push(pid);
+            }
+        }
+
+        for pid in dead_pids {
+            self.drm_pids.remove(&pid);
+        }
+
+        self.commit_client_bytes(client_bytes);
+    }
+
+    fn scan_pid_drm_fds(
+        &mut self,
+        proc_path: &Path,
+        pid: u32,
+        client_bytes: &mut HashMap<(String, String), u64>,
+    ) -> bool {
+        let fd_dir = proc_path.join("fd");
+        let Ok(fd_entries) = fs::read_dir(&fd_dir) else {
+            return false;
+        };
+
+        let mut has_any_drm_fd = false;
+
+        for fd_entry in fd_entries.flatten() {
+            let fd_name = fd_entry.file_name();
+            // Fast VFS readlink check: skip 99.9% of FDs (pipes, sockets, files)
+            // without opening `/proc/<pid>/fdinfo/<fd>`.
+            let Ok(target) = fs::read_link(fd_dir.join(&fd_name)) else {
+                continue;
+            };
+            let target_str = target.to_string_lossy();
+            if !target_str.starts_with("/dev/dri/") && !target_str.contains("anon_inode:[drm") {
+                continue;
+            }
+
+            has_any_drm_fd = true;
+            let fdinfo_path = proc_path.join("fdinfo").join(&fd_name);
+            let Ok(mut f) = File::open(fdinfo_path) else {
+                continue;
+            };
+            self.buf.clear();
+            if f.read_to_end(&mut self.buf).is_err() {
+                continue;
+            }
+            let Ok(text) = std::str::from_utf8(&self.buf) else {
+                continue;
+            };
+
+            let mut is_xe = false;
+            let mut pdev = String::new();
+            let mut client_id: Option<String> = None;
+            let mut resident_gtt_bytes: u64 = 0;
+            let mut resident_stolen_bytes: u64 = 0;
+
+            for line in text.lines() {
+                let Some((key, rest)) = line.split_once(':') else {
+                    continue;
+                };
+                let k = key.trim();
+                let v = rest.trim();
+
+                match k {
+                    "drm-driver" => {
+                        if v == "xe" {
+                            is_xe = true;
+                        }
+                    }
+                    "drm-pdev" => {
+                        pdev = v.to_string();
+                    }
+                    "drm-client-id" => {
+                        client_id = Some(v.to_string());
+                    }
+                    "drm-resident-gtt" => {
+                        let mut parts = v.split_whitespace();
+                        if let Some(num) = parts.next() {
+                            resident_gtt_bytes = parse_size_unit_to_bytes(num, parts.next());
+                        }
+                    }
+                    "drm-resident-stolen" => {
+                        let mut parts = v.split_whitespace();
+                        if let Some(num) = parts.next() {
+                            resident_stolen_bytes = parse_size_unit_to_bytes(num, parts.next());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
+            if !is_xe {
+                continue;
+            }
+
+            let total_resident = resident_gtt_bytes.saturating_add(resident_stolen_bytes);
+            if total_resident == 0 {
+                continue;
+            }
+
+            let dedup_key =
+                client_id.unwrap_or_else(|| format!("{pid}:{}", fd_name.to_string_lossy()));
+            let entry = client_bytes.entry((pdev, dedup_key)).or_insert(0);
+            if total_resident > *entry {
+                *entry = total_resident;
+            }
+        }
+
+        has_any_drm_fd
+    }
+
+    fn commit_client_bytes(&mut self, client_bytes: HashMap<(String, String), u64>) {
+        self.cached_used_by_pdev.clear();
+        for ((pdev, _), bytes) in client_bytes {
+            *self.cached_used_by_pdev.entry(pdev).or_insert(0) += bytes;
+        }
+        for val in self.cached_used_by_pdev.values_mut() {
+            *val /= 1024 * 1024;
+        }
+    }
+}
+
 pub struct HardwareCollector {
     proc_stat: File,
     proc_meminfo: File,
     stat_buf: Vec<u8>,
     mem_buf: Vec<u8>,
-    fdinfo_buf: Vec<u8>,
     small_buf: [u8; 64],
     dpm_buf: [u8; 256],
     prev_total: CpuTimes,
@@ -255,21 +466,21 @@ pub struct HardwareCollector {
     zrams: Vec<ZramHandle>,
     nvml: Option<Nvml>,
     gpus: Vec<GpuSource>,
+    xe_tracker: XeMemoryTracker,
 }
 
 impl HardwareCollector {
     pub fn new() -> anyhow::Result<Self> {
         let mut proc_stat = File::open("/proc/stat")?;
         let proc_meminfo = File::open("/proc/meminfo")?;
-        let stat_buf = Vec::with_capacity(8192);
+        let mut stat_buf = Vec::with_capacity(8192);
         let mem_buf = Vec::with_capacity(4096);
-        let fdinfo_buf = Vec::with_capacity(2048);
 
         let mut prev_total = CpuTimes::default();
         let mut prev_cores = Vec::new();
         parse_proc_stat(
             &mut proc_stat,
-            &mut stat_buf.clone(),
+            &mut stat_buf,
             &mut prev_total,
             &mut prev_cores,
         );
@@ -291,7 +502,6 @@ impl HardwareCollector {
             proc_meminfo,
             stat_buf,
             mem_buf,
-            fdinfo_buf,
             small_buf: [0u8; 64],
             dpm_buf: [0u8; 256],
             prev_total,
@@ -307,6 +517,7 @@ impl HardwareCollector {
             zrams,
             nvml,
             gpus,
+            xe_tracker: XeMemoryTracker::new(),
         })
     }
 
@@ -314,6 +525,7 @@ impl HardwareCollector {
         &mut self,
         snap: &mut SystemSnapshot,
         collect_per_core_freqs: bool,
+        window_open: bool,
     ) -> anyhow::Result<()> {
         // 1. CPU Utilization
         let mut cur_total = CpuTimes::default();
@@ -447,11 +659,9 @@ impl HardwareCollector {
             .gpus
             .iter()
             .any(|g| matches!(g, GpuSource::IntelXe { .. }));
-        let xe_used_by_pdev = if has_xe {
-            collect_xe_fdinfo_used_mb(&mut self.fdinfo_buf)
-        } else {
-            HashMap::new()
-        };
+        if has_xe {
+            self.xe_tracker.sample(window_open);
+        }
 
         for (dst, src) in snap.gpus.iter_mut().zip(self.gpus.iter_mut()) {
             match src {
@@ -519,9 +729,13 @@ impl HardwareCollector {
                         0
                     };
                     let used_mb = if !pci_bdf.is_empty() {
-                        xe_used_by_pdev.get(pci_bdf).copied().unwrap_or(0)
+                        self.xe_tracker
+                            .cached_used_by_pdev
+                            .get(pci_bdf)
+                            .copied()
+                            .unwrap_or(0)
                     } else {
-                        xe_used_by_pdev.values().copied().sum()
+                        self.xe_tracker.cached_used_by_pdev.values().copied().sum()
                     };
                     dst.vram_used_mb = used_mb;
                     dst.vram_total_mb = snap.mem.ram_total_mb / 2;
@@ -1050,10 +1264,6 @@ impl HardwareCollector {
     }
 }
 
-// ============================================================================
-// DRM xe fdinfo Client Memory Aggregation
-// ============================================================================
-
 fn parse_size_unit_to_bytes(val_str: &str, unit_str: Option<&str>) -> u64 {
     let Ok(val) = val_str.trim().parse::<u64>() else {
         return 0;
@@ -1066,108 +1276,6 @@ fn parse_size_unit_to_bytes(val_str: &str, unit_str: Option<&str>) -> u64 {
         _ => 1024u64,
     };
     val.saturating_mul(mult)
-}
-
-fn collect_xe_fdinfo_used_mb(buf: &mut Vec<u8>) -> HashMap<String, u64> {
-    // Key: (pdev_or_default, dedup_client_key) -> max resident bytes seen for that client
-    let mut client_bytes: HashMap<(String, String), u64> = HashMap::new();
-
-    let Ok(proc_entries) = fs::read_dir("/proc") else {
-        return HashMap::new();
-    };
-
-    for proc_entry in proc_entries.flatten() {
-        let pid_os = proc_entry.file_name();
-        let pid_str = pid_os.to_string_lossy();
-        if !pid_str.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-
-        let fdinfo_dir = proc_entry.path().join("fdinfo");
-        let Ok(fd_entries) = fs::read_dir(fdinfo_dir) else {
-            continue;
-        };
-
-        for fd_entry in fd_entries.flatten() {
-            let Ok(mut f) = File::open(fd_entry.path()) else {
-                continue;
-            };
-            buf.clear();
-            if f.read_to_end(buf).is_err() {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(buf) else {
-                continue;
-            };
-
-            let mut is_xe = false;
-            let mut pdev = String::new();
-            let mut client_id: Option<String> = None;
-            let mut resident_gtt_bytes: u64 = 0;
-            let mut resident_stolen_bytes: u64 = 0;
-
-            for line in text.lines() {
-                let Some((key, rest)) = line.split_once(':') else {
-                    continue;
-                };
-                let k = key.trim();
-                let v = rest.trim();
-
-                match k {
-                    "drm-driver" => {
-                        if v == "xe" {
-                            is_xe = true;
-                        }
-                    }
-                    "drm-pdev" => {
-                        pdev = v.to_string();
-                    }
-                    "drm-client-id" => {
-                        client_id = Some(v.to_string());
-                    }
-                    "drm-resident-gtt" => {
-                        let mut parts = v.split_whitespace();
-                        if let Some(num) = parts.next() {
-                            resident_gtt_bytes = parse_size_unit_to_bytes(num, parts.next());
-                        }
-                    }
-                    "drm-resident-stolen" => {
-                        let mut parts = v.split_whitespace();
-                        if let Some(num) = parts.next() {
-                            resident_stolen_bytes = parse_size_unit_to_bytes(num, parts.next());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            if !is_xe {
-                continue;
-            }
-
-            let total_resident = resident_gtt_bytes.saturating_add(resident_stolen_bytes);
-            if total_resident == 0 {
-                continue;
-            }
-
-            let dedup_key = client_id
-                .unwrap_or_else(|| format!("{pid_str}:{}", fd_entry.file_name().to_string_lossy()));
-            let entry = client_bytes.entry((pdev, dedup_key)).or_insert(0);
-            if total_resident > *entry {
-                *entry = total_resident;
-            }
-        }
-    }
-
-    let mut sum_bytes_by_pdev: HashMap<String, u64> = HashMap::new();
-    for ((pdev, _), bytes) in client_bytes {
-        *sum_bytes_by_pdev.entry(pdev).or_insert(0) += bytes;
-    }
-
-    sum_bytes_by_pdev
-        .into_iter()
-        .map(|(pdev, bytes)| (pdev, bytes / (1024 * 1024)))
-        .collect()
 }
 
 // ============================================================================

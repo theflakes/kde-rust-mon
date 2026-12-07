@@ -441,7 +441,10 @@ impl TraySharedState {
 
         let seq = self.window_seq.fetch_add(1, Ordering::Relaxed);
 
+        // DRI_PRIME=0 ensures the UI window runs on the primary integrated GPU
+        // rather than waking a secondary OCuLink/USB4 discrete GPU from D3cold.
         let Ok(mut child) = Command::new(exe)
+            .env("DRI_PRIME", "0")
             .arg("--gui-worker")
             .arg("--piped")
             .arg(format!("--window-seq={seq}"))
@@ -549,23 +552,45 @@ impl TraySharedState {
     }
 }
 
+/// Tracks only the 22px integer bar heights rendered in the tray icon so `ksni`
+/// doesn't push D-Bus `NewIcon` pixmap updates to `plasmashell` on 0.1W/0.1C jitter.
 #[derive(PartialEq, Eq, Default)]
-struct VisualDigest {
+struct TrayIconDigest {
+    cpu_bar_px: i32,
+    ram_bar_px: i32,
+    gpu_bar_px: i32,
+}
+
+impl TrayIconDigest {
+    fn from_snapshot(s: &SystemSnapshot) -> Self {
+        let max_gpu = s.gpus.iter().map(|g| g.load_pct).max().unwrap_or(0);
+        Self {
+            cpu_bar_px: ((s.cpu_total_pct / 100.0) * 22.0).round() as i32,
+            ram_bar_px: ((s.mem.ram_pct / 100.0) * 22.0).round() as i32,
+            gpu_bar_px: ((max_gpu as f32 / 100.0) * 22.0).round() as i32,
+        }
+    }
+}
+
+/// Tracks values at the exact precision formatted in the GUI so `egui` skips
+/// GPU frame submissions when nothing visible on screen actually changed.
+#[derive(PartialEq, Eq, Default)]
+struct GuiDisplayDigest {
     sys_power_tenths: u32,
     battery_pct: Option<u8>,
     cpu_pct_tenths: u32,
     cpu_avg_mhz: u32,
     cpu_temp_tenths: u32,
     cpu_power_tenths: u32,
-    ram_used_mb: u64,
+    ram_used_10mb: u64,
     ram_current_mts: u32,
     ram_power_tenths: u32,
-    swap_used_mb: u64,
-    zram_compr_kb: u64,
+    swap_used_10mb: u64,
+    zram_compr_100kb: u64,
     gpu_digest: Vec<(u32, u32, u32, u64, u32, u32)>,
 }
 
-impl VisualDigest {
+impl GuiDisplayDigest {
     fn from_snapshot(s: &SystemSnapshot) -> Self {
         Self {
             sys_power_tenths: (s.sys_power_w * 10.0).round() as u32,
@@ -574,11 +599,11 @@ impl VisualDigest {
             cpu_avg_mhz: s.cpu_avg_mhz,
             cpu_temp_tenths: (s.cpu_temp_c * 10.0).round() as u32,
             cpu_power_tenths: (s.cpu_power_w * 10.0).round() as u32,
-            ram_used_mb: s.mem.ram_used_mb,
+            ram_used_10mb: s.mem.ram_used_mb / 10,
             ram_current_mts: s.mem.ram_current_mts,
             ram_power_tenths: (s.mem.ram_power_w * 10.0).round() as u32,
-            swap_used_mb: s.mem.swap_used_mb,
-            zram_compr_kb: s.zrams.iter().map(|z| z.compr_bytes / 1024).sum(),
+            swap_used_10mb: s.mem.swap_used_mb / 10,
+            zram_compr_100kb: s.zrams.iter().map(|z| z.compr_bytes / 102_400).sum(),
             gpu_digest: s
                 .gpus
                 .iter()
@@ -906,7 +931,7 @@ struct GuiWorkerState {
 struct MonitorWindowApp {
     state: Arc<GuiWorkerState>,
     config: AppConfig,
-    frame_count: u32,
+    initial_fit_applied: bool,
 }
 
 impl MonitorWindowApp {
@@ -926,7 +951,7 @@ impl MonitorWindowApp {
         Self {
             state,
             config,
-            frame_count: 0,
+            initial_fit_applied: false,
         }
     }
 }
@@ -1321,7 +1346,6 @@ fn measure_viewport_size(config: &AppConfig, snap: &SystemSnapshot) -> [f32; 2] 
 
     let big = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(4000.0, 4000.0));
 
-    // ---- Pass 1: natural width of the top control bar ----
     let mut top_bar_width: f32 = 0.0;
     let _ = ctx.run(
         egui::RawInput {
@@ -1380,13 +1404,9 @@ fn measure_viewport_size(config: &AppConfig, snap: &SystemSnapshot) -> [f32; 2] 
         },
     );
 
-    // Width the body will actually have inside the window. This must match the
-    // live `update()`, where the body fills the central-panel content width and
-    // bar_w = available_width - 16.
     let content_width = top_bar_width.max(card_w);
     let bar_w = (content_width - 16.0).max(200.0);
 
-    // ---- Pass 2: full height at the real content width (top bar rendered once, inside) ----
     let mut content_height: f32 = 0.0;
     let _ = ctx.run(
         egui::RawInput {
@@ -1570,15 +1590,12 @@ impl eframe::App for MonitorWindowApp {
                 });
         });
 
-        // The compositor may ignore or alter the initial inner size while the window is
-        // still being mapped, so re-apply the measured fit a few times right after
-        // startup (the same command the Fit button sends, which is known to work).
-        self.frame_count = self.frame_count.saturating_add(1);
-        if fit_target.is_none() && matches!(self.frame_count, 3 | 8 | 20) {
-            fit_target = Some(measure_viewport_size(&self.config, &snap));
-        }
-        if self.frame_count < 21 {
-            ctx.request_repaint_after(Duration::from_millis(30));
+        // Apply fitted inner size once after initial Wayland/X11 surface map
+        if !self.initial_fit_applied {
+            self.initial_fit_applied = true;
+            if fit_target.is_none() {
+                fit_target = Some(measure_viewport_size(&self.config, &snap));
+            }
         }
 
         if let Some([w, h]) = fit_target {
@@ -1603,12 +1620,12 @@ fn run_gui_worker(piped_mode: bool, window_seq: u64) -> anyhow::Result<()> {
     } else {
         let mut collector = HardwareCollector::new()?;
         let mut snap = SystemSnapshot::default();
-        collector.sample_into(&mut snap, config.show_per_core)?;
+        collector.sample_into(&mut snap, config.show_per_core, true)?;
         snap
     };
 
     let initial_size = measure_viewport_size(&config, &initial_snapshot);
-    let initial_digest = VisualDigest::from_snapshot(&initial_snapshot);
+    let initial_digest = GuiDisplayDigest::from_snapshot(&initial_snapshot);
     let state = Arc::new(GuiWorkerState {
         snapshot: Mutex::new(initial_snapshot),
         interval_ms: AtomicU64::new(config.interval_ms),
@@ -1623,7 +1640,7 @@ fn run_gui_worker(piped_mode: bool, window_seq: u64) -> anyhow::Result<()> {
             let mut stdin = io::stdin().lock();
             let mut prev_digest = initial_digest;
             while let Ok(snap) = decode_snapshot(&mut stdin) {
-                let digest = VisualDigest::from_snapshot(&snap);
+                let digest = GuiDisplayDigest::from_snapshot(&snap);
                 let per_core = state_bg.show_per_core.load(Ordering::Relaxed);
                 if let Ok(mut guard) = state_bg.snapshot.lock() {
                     *guard = snap;
@@ -1649,8 +1666,11 @@ fn run_gui_worker(piped_mode: bool, window_seq: u64) -> anyhow::Result<()> {
                 let sleep_ms = state_bg.interval_ms.load(Ordering::Relaxed);
                 thread::sleep(Duration::from_millis(sleep_ms));
                 let per_core = state_bg.show_per_core.load(Ordering::Relaxed);
-                if collector.sample_into(&mut local_snap, per_core).is_ok() {
-                    let digest = VisualDigest::from_snapshot(&local_snap);
+                if collector
+                    .sample_into(&mut local_snap, per_core, true)
+                    .is_ok()
+                {
+                    let digest = GuiDisplayDigest::from_snapshot(&local_snap);
                     if let Ok(mut guard) = state_bg.snapshot.lock() {
                         *guard = local_snap.clone();
                     }
@@ -1754,8 +1774,8 @@ fn main() -> anyhow::Result<()> {
 
     let mut collector = HardwareCollector::new()?;
     let mut snapshot = SystemSnapshot::default();
-    collector.sample_into(&mut snapshot, initial_per_core)?;
-    let mut prev_digest = VisualDigest::from_snapshot(&snapshot);
+    collector.sample_into(&mut snapshot, initial_per_core, !start_hidden)?;
+    let mut prev_tray_digest = TrayIconDigest::from_snapshot(&snapshot);
 
     let shared = Arc::new(TraySharedState {
         interval_ms: AtomicU64::new(saved_cfg.interval_ms),
@@ -1783,17 +1803,23 @@ fn main() -> anyhow::Result<()> {
         let sleep_ms = shared.interval_ms.load(Ordering::Relaxed);
         thread::sleep(Duration::from_millis(sleep_ms));
 
-        let per_core = shared.collect_per_core_freqs.load(Ordering::Relaxed);
-        if collector.sample_into(&mut snapshot, per_core).is_ok() {
+        let window_open = shared.is_window_open();
+        let per_core = window_open && shared.collect_per_core_freqs.load(Ordering::Relaxed);
+        if collector
+            .sample_into(&mut snapshot, per_core, window_open)
+            .is_ok()
+        {
             if let Ok(mut guard) = shared.latest_snapshot.lock() {
                 *guard = snapshot.clone();
             }
 
-            shared.push_snapshot_to_gui(&snapshot);
+            if window_open {
+                shared.push_snapshot_to_gui(&snapshot);
+            }
 
-            let digest = VisualDigest::from_snapshot(&snapshot);
-            if digest != prev_digest {
-                prev_digest = digest;
+            let tray_digest = TrayIconDigest::from_snapshot(&snapshot);
+            if tray_digest != prev_tray_digest {
+                prev_tray_digest = tray_digest;
                 let snap_for_tray = snapshot.clone();
                 tray_handle.update(|tray: &mut KdeResourceTray| {
                     tray.snapshot = snap_for_tray;
