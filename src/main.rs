@@ -5,7 +5,7 @@ mod collector;
 use collector::{GpuMetrics, HardwareCollector, MemoryMetrics, SystemSnapshot, ZramMetrics};
 use eframe::egui::{
     self, Color32, FontData, FontDefinitions, FontFamily, FontId, ProgressBar, RichText, TextStyle,
-    Vec2, ViewportBuilder, ViewportCommand,
+    Vec2, ViewportBuilder, ViewportCommand, WindowLevel,
 };
 use ksni::{
     Icon, MenuItem, ToolTip, Tray, TrayService,
@@ -323,6 +323,7 @@ struct AppConfig {
     font_choice: FontChoice,
     font_size: f32,
     interval_ms: u64,
+    always_on_top: bool,
     show_per_core: bool,
 }
 
@@ -332,6 +333,7 @@ impl Default for AppConfig {
             font_choice: FontChoice::Sans,
             font_size: 13.0,
             interval_ms: 1000,
+            always_on_top: false,
             show_per_core: false,
         }
     }
@@ -372,6 +374,7 @@ impl AppConfig {
                             }
                         }
                     }
+                    "always_on_top" => cfg.always_on_top = v.trim() == "true",
                     "show_per_core" => cfg.show_per_core = v.trim() == "true",
                     _ => {}
                 }
@@ -386,10 +389,11 @@ impl AppConfig {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "font_family={}\nfont_size={:.1}\ninterval_ms={}\nshow_per_core={}\n",
+            "font_family={}\nfont_size={:.1}\ninterval_ms={}\nalways_on_top={}\nshow_per_core={}\n",
             self.font_choice.as_key(),
             self.font_size,
             self.interval_ms,
+            self.always_on_top,
             self.show_per_core
         );
         let _ = fs::write(path, body);
@@ -441,10 +445,7 @@ impl TraySharedState {
 
         let seq = self.window_seq.fetch_add(1, Ordering::Relaxed);
 
-        // DRI_PRIME=0 ensures the UI window runs on the primary integrated GPU
-        // rather than waking a secondary OCuLink/USB4 discrete GPU from D3cold.
         let Ok(mut child) = Command::new(exe)
-            .env("DRI_PRIME", "0")
             .arg("--gui-worker")
             .arg("--piped")
             .arg(format!("--window-seq={seq}"))
@@ -552,45 +553,23 @@ impl TraySharedState {
     }
 }
 
-/// Tracks only the 22px integer bar heights rendered in the tray icon so `ksni`
-/// doesn't push D-Bus `NewIcon` pixmap updates to `plasmashell` on 0.1W/0.1C jitter.
 #[derive(PartialEq, Eq, Default)]
-struct TrayIconDigest {
-    cpu_bar_px: i32,
-    ram_bar_px: i32,
-    gpu_bar_px: i32,
-}
-
-impl TrayIconDigest {
-    fn from_snapshot(s: &SystemSnapshot) -> Self {
-        let max_gpu = s.gpus.iter().map(|g| g.load_pct).max().unwrap_or(0);
-        Self {
-            cpu_bar_px: ((s.cpu_total_pct / 100.0) * 22.0).round() as i32,
-            ram_bar_px: ((s.mem.ram_pct / 100.0) * 22.0).round() as i32,
-            gpu_bar_px: ((max_gpu as f32 / 100.0) * 22.0).round() as i32,
-        }
-    }
-}
-
-/// Tracks values at the exact precision formatted in the GUI so `egui` skips
-/// GPU frame submissions when nothing visible on screen actually changed.
-#[derive(PartialEq, Eq, Default)]
-struct GuiDisplayDigest {
+struct VisualDigest {
     sys_power_tenths: u32,
     battery_pct: Option<u8>,
     cpu_pct_tenths: u32,
     cpu_avg_mhz: u32,
     cpu_temp_tenths: u32,
     cpu_power_tenths: u32,
-    ram_used_10mb: u64,
+    ram_used_mb: u64,
     ram_current_mts: u32,
     ram_power_tenths: u32,
-    swap_used_10mb: u64,
-    zram_compr_100kb: u64,
+    swap_used_mb: u64,
+    zram_compr_kb: u64,
     gpu_digest: Vec<(u32, u32, u32, u64, u32, u32)>,
 }
 
-impl GuiDisplayDigest {
+impl VisualDigest {
     fn from_snapshot(s: &SystemSnapshot) -> Self {
         Self {
             sys_power_tenths: (s.sys_power_w * 10.0).round() as u32,
@@ -599,11 +578,11 @@ impl GuiDisplayDigest {
             cpu_avg_mhz: s.cpu_avg_mhz,
             cpu_temp_tenths: (s.cpu_temp_c * 10.0).round() as u32,
             cpu_power_tenths: (s.cpu_power_w * 10.0).round() as u32,
-            ram_used_10mb: s.mem.ram_used_mb / 10,
+            ram_used_mb: s.mem.ram_used_mb,
             ram_current_mts: s.mem.ram_current_mts,
             ram_power_tenths: (s.mem.ram_power_w * 10.0).round() as u32,
-            swap_used_10mb: s.mem.swap_used_mb / 10,
-            zram_compr_100kb: s.zrams.iter().map(|z| z.compr_bytes / 102_400).sum(),
+            swap_used_mb: s.mem.swap_used_mb,
+            zram_compr_kb: s.zrams.iter().map(|z| z.compr_bytes / 1024).sum(),
             gpu_digest: s
                 .gpus
                 .iter()
@@ -655,7 +634,7 @@ impl Tray for KdeResourceTray {
     }
 
     fn icon_name(&self) -> String {
-        "utilities-system-monitor".into()
+        String::new()
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
@@ -663,22 +642,42 @@ impl Tray for KdeResourceTray {
     }
 
     fn icon_pixmap(&self) -> Vec<Icon> {
-        let width = 22;
+        let width = 30;
         let height = 22;
         let mut data = vec![0u8; (width * height * 4) as usize];
 
-        let cpu_fill = ((self.snapshot.cpu_total_pct / 100.0) * height as f32).round() as i32;
-        draw_bar(&mut data, width, height, 1, 6, cpu_fill, [255, 0, 188, 212]);
+        let watts_frac = (self.snapshot.sys_power_w / 60.0).clamp(0.0, 1.0);
+        let watts_fill = (watts_frac * height as f32).round() as i32;
+        draw_bar(
+            &mut data,
+            width,
+            height,
+            1,
+            5,
+            watts_fill,
+            [255, 255, 183, 77],
+        );
 
-        let ram_fill = ((self.snapshot.mem.ram_pct / 100.0) * height as f32).round() as i32;
+        let overall_fill = ((self.snapshot.mem.ram_pct / 100.0) * height as f32).round() as i32;
         draw_bar(
             &mut data,
             width,
             height,
             8,
-            13,
-            ram_fill,
+            12,
+            overall_fill,
             [255, 171, 71, 188],
+        );
+
+        let cpu_fill = ((self.snapshot.cpu_total_pct / 100.0) * height as f32).round() as i32;
+        draw_bar(
+            &mut data,
+            width,
+            height,
+            15,
+            19,
+            cpu_fill,
+            [255, 0, 188, 212],
         );
 
         let max_gpu = self
@@ -693,8 +692,8 @@ impl Tray for KdeResourceTray {
             &mut data,
             width,
             height,
-            15,
-            20,
+            22,
+            26,
             gpu_fill,
             [255, 76, 175, 80],
         );
@@ -931,7 +930,7 @@ struct GuiWorkerState {
 struct MonitorWindowApp {
     state: Arc<GuiWorkerState>,
     config: AppConfig,
-    initial_fit_applied: bool,
+    did_initial_fit: bool,
 }
 
 impl MonitorWindowApp {
@@ -944,6 +943,11 @@ impl MonitorWindowApp {
         setup_system_fonts(&cc.egui_ctx);
         apply_font_style(&cc.egui_ctx, config.font_choice, config.font_size);
 
+        if config.always_on_top {
+            cc.egui_ctx
+                .send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+        }
+
         if let Ok(mut guard) = state.egui_ctx.lock() {
             *guard = Some(cc.egui_ctx.clone());
         }
@@ -951,7 +955,7 @@ impl MonitorWindowApp {
         Self {
             state,
             config,
-            initial_fit_applied: false,
+            did_initial_fit: false,
         }
     }
 }
@@ -975,8 +979,8 @@ fn render_monitor_contents(
     } else {
         1.0
     };
-    let cols: usize = if config.show_per_core { 3 } else { 4 };
-    let cell_w = if !config.show_per_core {
+    let cols: usize = if snap.cpu_cores_mhz.is_empty() { 4 } else { 3 };
+    let cell_w = if snap.cpu_cores_mhz.is_empty() {
         92.0 * scale * mono_boost
     } else {
         136.0 * scale * mono_boost
@@ -1059,6 +1063,16 @@ fn render_monitor_contents(
                     }
                 }
             });
+
+        if ui.checkbox(&mut config.always_on_top, "Pin").changed() {
+            let level = if config.always_on_top {
+                WindowLevel::AlwaysOnTop
+            } else {
+                WindowLevel::Normal
+            };
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+            *config_dirty = true;
+        }
 
         if ui
             .small_button("Fit")
@@ -1203,16 +1217,13 @@ fn render_monitor_contents(
                         .color(Color32::from_rgb(129, 199, 132)),
                 );
             });
-            ui.add(
-                egui::Label::new(format!(
-                    "Data: {} -> Compr: {} | RAM: {} / {}",
-                    format_bytes(z.data_bytes),
-                    format_bytes(z.compr_bytes),
-                    format_bytes(z.total_ram_bytes),
-                    format_bytes(z.disksize_bytes),
-                ))
-                .wrap_mode(egui::TextWrapMode::Extend),
-            );
+            ui.label(format!(
+                "Data: {} -> Compr: {} | RAM: {} / {}",
+                format_bytes(z.data_bytes),
+                format_bytes(z.compr_bytes),
+                format_bytes(z.total_ram_bytes),
+                format_bytes(z.disksize_bytes),
+            ));
         }
     });
 
@@ -1290,12 +1301,7 @@ fn render_monitor_contents(
                 } else {
                     "Unified Memory (Shared System RAM)".to_string()
                 };
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(unified_text).color(Color32::from_rgb(180, 185, 195)),
-                    )
-                    .wrap_mode(egui::TextWrapMode::Extend),
-                );
+                ui.label(RichText::new(unified_text).color(Color32::from_rgb(180, 185, 195)));
             }
         });
     }
@@ -1303,18 +1309,22 @@ fn render_monitor_contents(
     fit_target
 }
 
-/// Horizontal space `ui.group` consumes around its content (inner margin + stroke).
-const GROUP_OVERHEAD: f32 = 14.0;
-
 fn measure_viewport_size(config: &AppConfig, snap: &SystemSnapshot) -> [f32; 2] {
     let ctx = egui::Context::default();
     ctx.set_visuals(egui::Visuals::dark());
     setup_system_fonts(&ctx);
     apply_font_style(&ctx, config.font_choice, config.font_size);
 
-    let panel_frame = egui::Frame::central_panel(&ctx.style());
-    let margins_x = panel_frame.inner_margin.left + panel_frame.inner_margin.right;
-    let margins_y = panel_frame.inner_margin.top + panel_frame.inner_margin.bottom;
+    let mut sim_cfg = config.clone();
+    let mut sim_interval = config.interval_ms;
+    let mut sim_dirty = false;
+    let sim_state = GuiWorkerState {
+        snapshot: Mutex::new(snap.clone()),
+        interval_ms: AtomicU64::new(config.interval_ms),
+        show_per_core: AtomicBool::new(config.show_per_core),
+        egui_ctx: Mutex::new(None),
+        piped_mode: false,
+    };
 
     let scale = config.font_size / 13.0;
     let mono_boost = if config.font_choice == FontChoice::Mono {
@@ -1334,29 +1344,22 @@ fn measure_viewport_size(config: &AppConfig, snap: &SystemSnapshot) -> [f32; 2] 
         0.0
     };
     let target_bar_w = (440.0 * scale * mono_boost).max(grid_w);
-    let card_w = target_bar_w + 24.0;
-
-    let sim_state = GuiWorkerState {
-        snapshot: Mutex::new(snap.clone()),
-        interval_ms: AtomicU64::new(config.interval_ms),
-        show_per_core: AtomicBool::new(config.show_per_core),
-        egui_ctx: Mutex::new(None),
-        piped_mode: false,
-    };
-
-    let big = egui::Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(4000.0, 4000.0));
 
     let mut top_bar_width: f32 = 0.0;
+    let mut content_height: f32 = 0.0;
+
     let _ = ctx.run(
         egui::RawInput {
-            screen_rect: Some(big),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                Vec2::new(2400.0, 2400.0),
+            )),
             ..Default::default()
         },
         |ctx| {
             let _ = egui::CentralPanel::default().show(ctx, |ui| {
-                let sim_cfg = config.clone();
-                let sim_interval = config.interval_ms;
-                let resp = ui.horizontal(|ui| {
+                let start_y = ui.min_rect().top();
+                let top_resp = ui.horizontal(|ui| {
                     ui.heading(RichText::new("KDE Monitor").strong());
 
                     if snap.sys_power_w > 0.0 || snap.battery_pct.is_some() {
@@ -1396,55 +1399,45 @@ fn measure_viewport_size(config: &AppConfig, snap: &SystemSnapshot) -> [f32; 2] 
                         .width(52.0 * (sim_cfg.font_size / 13.0))
                         .show_ui(ui, |_| {});
 
+                    let _ = ui.checkbox(&mut sim_cfg.always_on_top, "Pin");
                     let _ = ui.small_button("Fit");
                     let _ = ui.button("Hide");
                 });
-                top_bar_width = resp.response.rect.width();
-            });
-        },
-    );
+                top_bar_width = top_resp.response.rect.width();
 
-    let content_width = top_bar_width.max(card_w);
-    let bar_w = (content_width - 16.0).max(200.0);
-
-    let mut content_height: f32 = 0.0;
-    let _ = ctx.run(
-        egui::RawInput {
-            screen_rect: Some(big),
-            ..Default::default()
-        },
-        |ctx| {
-            let _ = egui::CentralPanel::default().show(ctx, |ui| {
-                let start_y = ui.min_rect().top();
-                let mut child = ui.new_child(
+                let mut child_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(egui::Rect::from_min_size(
                             ui.cursor().min,
-                            Vec2::new(content_width, 4000.0),
+                            Vec2::new(target_bar_w + 48.0, 2400.0),
                         ))
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
-                let mut sim_cfg = config.clone();
-                let mut sim_interval = config.interval_ms;
-                let mut sim_dirty = false;
                 let _ = render_monitor_contents(
-                    &mut child,
+                    &mut child_ui,
                     ctx,
                     snap,
                     &mut sim_cfg,
                     &mut sim_interval,
                     &sim_state,
                     &mut sim_dirty,
-                    bar_w,
+                    target_bar_w,
                 );
-                content_height = (child.min_rect().bottom() - start_y).max(0.0);
+                content_height = (child_ui.min_rect().bottom() - start_y - 18.0).max(0.0);
             });
         },
     );
 
+    let panel_frame = egui::Frame::central_panel(&ctx.style());
     let ppp = ctx.pixels_per_point().max(1.0);
-    let w = (((content_width + margins_x).max(260.0)) * ppp).ceil() / ppp;
-    let h = (((content_height + margins_y).max(140.0)) * ppp).ceil() / ppp;
+    let card_w = target_bar_w + 24.0;
+    let raw_w =
+        top_bar_width.max(card_w) + panel_frame.inner_margin.left + panel_frame.inner_margin.right;
+    let raw_h = content_height + panel_frame.inner_margin.top + panel_frame.inner_margin.bottom;
+
+    let w = ((raw_w.max(260.0)) * ppp).ceil() / ppp;
+    let h = ((raw_h.max(140.0)) * ppp).ceil() / ppp;
+
     [w, h]
 }
 
@@ -1569,15 +1562,20 @@ impl eframe::App for MonitorWindowApp {
 
         let mut cur_interval = self.state.interval_ms.load(Ordering::Relaxed);
         let mut config_dirty = false;
-        let mut fit_target = None;
+        let mut fit_target = if !self.did_initial_fit {
+            self.did_initial_fit = true;
+            Some(measure_viewport_size(&self.config, &snap))
+        } else {
+            None
+        };
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            let bar_w = (ui.available_width() - GROUP_OVERHEAD).max(200.0);
+            let bar_w = (ui.available_width() - 16.0).max(200.0);
 
             egui::ScrollArea::both()
                 .auto_shrink([true, true])
                 .show(ui, |ui| {
-                    fit_target = render_monitor_contents(
+                    if let Some(manual_fit) = render_monitor_contents(
                         ui,
                         ctx,
                         &snap,
@@ -1586,17 +1584,11 @@ impl eframe::App for MonitorWindowApp {
                         &self.state,
                         &mut config_dirty,
                         bar_w,
-                    );
+                    ) {
+                        fit_target = Some(manual_fit);
+                    }
                 });
         });
-
-        // Apply fitted inner size once after initial Wayland/X11 surface map
-        if !self.initial_fit_applied {
-            self.initial_fit_applied = true;
-            if fit_target.is_none() {
-                fit_target = Some(measure_viewport_size(&self.config, &snap));
-            }
-        }
 
         if let Some([w, h]) = fit_target {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(w, h)));
@@ -1625,7 +1617,7 @@ fn run_gui_worker(piped_mode: bool, window_seq: u64) -> anyhow::Result<()> {
     };
 
     let initial_size = measure_viewport_size(&config, &initial_snapshot);
-    let initial_digest = GuiDisplayDigest::from_snapshot(&initial_snapshot);
+    let initial_digest = VisualDigest::from_snapshot(&initial_snapshot);
     let state = Arc::new(GuiWorkerState {
         snapshot: Mutex::new(initial_snapshot),
         interval_ms: AtomicU64::new(config.interval_ms),
@@ -1640,7 +1632,7 @@ fn run_gui_worker(piped_mode: bool, window_seq: u64) -> anyhow::Result<()> {
             let mut stdin = io::stdin().lock();
             let mut prev_digest = initial_digest;
             while let Ok(snap) = decode_snapshot(&mut stdin) {
-                let digest = GuiDisplayDigest::from_snapshot(&snap);
+                let digest = VisualDigest::from_snapshot(&snap);
                 let per_core = state_bg.show_per_core.load(Ordering::Relaxed);
                 if let Ok(mut guard) = state_bg.snapshot.lock() {
                     *guard = snap;
@@ -1670,7 +1662,7 @@ fn run_gui_worker(piped_mode: bool, window_seq: u64) -> anyhow::Result<()> {
                     .sample_into(&mut local_snap, per_core, true)
                     .is_ok()
                 {
-                    let digest = GuiDisplayDigest::from_snapshot(&local_snap);
+                    let digest = VisualDigest::from_snapshot(&local_snap);
                     if let Ok(mut guard) = state_bg.snapshot.lock() {
                         *guard = local_snap.clone();
                     }
@@ -1775,7 +1767,7 @@ fn main() -> anyhow::Result<()> {
     let mut collector = HardwareCollector::new()?;
     let mut snapshot = SystemSnapshot::default();
     collector.sample_into(&mut snapshot, initial_per_core, !start_hidden)?;
-    let mut prev_tray_digest = TrayIconDigest::from_snapshot(&snapshot);
+    let mut prev_digest = VisualDigest::from_snapshot(&snapshot);
 
     let shared = Arc::new(TraySharedState {
         interval_ms: AtomicU64::new(saved_cfg.interval_ms),
@@ -1803,8 +1795,8 @@ fn main() -> anyhow::Result<()> {
         let sleep_ms = shared.interval_ms.load(Ordering::Relaxed);
         thread::sleep(Duration::from_millis(sleep_ms));
 
+        let per_core = shared.collect_per_core_freqs.load(Ordering::Relaxed);
         let window_open = shared.is_window_open();
-        let per_core = window_open && shared.collect_per_core_freqs.load(Ordering::Relaxed);
         if collector
             .sample_into(&mut snapshot, per_core, window_open)
             .is_ok()
@@ -1813,13 +1805,11 @@ fn main() -> anyhow::Result<()> {
                 *guard = snapshot.clone();
             }
 
-            if window_open {
-                shared.push_snapshot_to_gui(&snapshot);
-            }
+            shared.push_snapshot_to_gui(&snapshot);
 
-            let tray_digest = TrayIconDigest::from_snapshot(&snapshot);
-            if tray_digest != prev_tray_digest {
-                prev_tray_digest = tray_digest;
+            let digest = VisualDigest::from_snapshot(&snapshot);
+            if digest != prev_digest {
+                prev_digest = digest;
                 let snap_for_tray = snapshot.clone();
                 tray_handle.update(|tray: &mut KdeResourceTray| {
                     tray.snapshot = snap_for_tray;
