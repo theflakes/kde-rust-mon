@@ -936,6 +936,7 @@ struct LayoutShapeKey {
     num_gpus: usize,
     num_zrams: usize,
     has_swap: bool,
+    has_battery: bool,
 }
 
 impl LayoutShapeKey {
@@ -948,6 +949,7 @@ impl LayoutShapeKey {
             num_gpus: snap.gpus.len(),
             num_zrams: snap.zrams.len(),
             has_swap: snap.mem.swap_total_mb > 0,
+            has_battery: snap.battery_pct.is_some(),
         }
     }
 }
@@ -999,6 +1001,20 @@ fn per_core_grid_metrics(config: &AppConfig) -> (usize, f32, f32) {
     (cols, cell_w, mono_boost)
 }
 
+fn power_badge_min_width(ui: &egui::Ui, has_battery: bool) -> f32 {
+    let sample = if has_battery {
+        "1000.0W (AC 100%)"
+    } else {
+        "1000.0W"
+    };
+    let font_id = TextStyle::Body.resolve(ui.style());
+    ui.fonts(|f| {
+        f.layout_no_wrap(sample.to_owned(), font_id, Color32::from_rgb(255, 183, 77))
+            .size()
+            .x
+    })
+}
+
 fn render_monitor_contents(
     ui: &mut egui::Ui,
     ctx: &egui::Context,
@@ -1017,24 +1033,31 @@ fn render_monitor_contents(
     ui.horizontal(|ui| {
         ui.heading(RichText::new("KDE Monitor").strong());
 
-        if snap.sys_power_w > 0.0 || snap.battery_pct.is_some() {
-            let badge = match (snap.sys_power_w > 0.0, snap.battery_pct) {
-                (true, Some(b)) if snap.sys_power_is_battery => {
-                    format!("{:.1}W ({b}%)", snap.sys_power_w)
-                }
-                (true, Some(b)) => format!("{:.1}W (AC {b}%)", snap.sys_power_w),
-                (true, None) => format!("{:.1}W", snap.sys_power_w),
-                (false, Some(b)) => format!("AC {b}%"),
-                (false, None) => String::new(),
-            };
-            if !badge.is_empty() {
-                ui.label(
-                    RichText::new(badge)
-                        .color(Color32::from_rgb(255, 183, 77))
-                        .strong(),
-                );
+        let has_battery = snap.battery_pct.is_some();
+        let reserved_w = power_badge_min_width(ui, has_battery);
+        let badge = match (snap.sys_power_w > 0.0, snap.battery_pct) {
+            (true, Some(b)) if snap.sys_power_is_battery => {
+                format!("{:.1}W ({b}%)", snap.sys_power_w)
             }
-        }
+            (true, Some(b)) => format!("{:.1}W (AC {b}%)", snap.sys_power_w),
+            (true, None) => format!("{:.1}W", snap.sys_power_w),
+            (false, Some(b)) => format!("AC {b}%"),
+            (false, None) => String::new(),
+        };
+        ui.allocate_ui_with_layout(
+            Vec2::new(reserved_w, ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(reserved_w);
+                if !badge.is_empty() {
+                    ui.label(
+                        RichText::new(badge)
+                            .color(Color32::from_rgb(255, 183, 77))
+                            .strong(),
+                    );
+                }
+            },
+        );
 
         ui.separator();
 
@@ -1379,24 +1402,25 @@ fn measure_viewport_size(config: &AppConfig, snap: &SystemSnapshot, real_ppp: f3
                 let top_resp = ui.horizontal(|ui| {
                     ui.heading(RichText::new("KDE Monitor").strong());
 
-                    if snap.sys_power_w > 0.0 || snap.battery_pct.is_some() {
-                        let badge = match (snap.sys_power_w > 0.0, snap.battery_pct) {
-                            (true, Some(b)) if snap.sys_power_is_battery => {
-                                format!("{:.1}W ({b}%)", snap.sys_power_w)
-                            }
-                            (true, Some(b)) => format!("{:.1}W (AC {b}%)", snap.sys_power_w),
-                            (true, None) => format!("{:.1}W", snap.sys_power_w),
-                            (false, Some(b)) => format!("AC {b}%"),
-                            (false, None) => String::new(),
-                        };
-                        if !badge.is_empty() {
+                    let has_battery = snap.battery_pct.is_some();
+                    let reserved_w = power_badge_min_width(ui, has_battery);
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(reserved_w, ui.spacing().interact_size.y),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.set_min_width(reserved_w);
+                            let sample = if has_battery {
+                                "1000.0W (AC 100%)"
+                            } else {
+                                "1000.0W"
+                            };
                             ui.label(
-                                RichText::new(badge)
+                                RichText::new(sample)
                                     .color(Color32::from_rgb(255, 183, 77))
                                     .strong(),
                             );
-                        }
-                    }
+                        },
+                    );
 
                     ui.separator();
 
