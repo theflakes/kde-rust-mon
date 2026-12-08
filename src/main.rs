@@ -927,10 +927,36 @@ struct GuiWorkerState {
     piped_mode: bool,
 }
 
+#[derive(PartialEq, Eq, Clone, Copy)]
+struct LayoutShapeKey {
+    show_per_core: bool,
+    font_choice: FontChoice,
+    font_size_bits: u32,
+    num_cores: usize,
+    num_gpus: usize,
+    num_zrams: usize,
+    has_swap: bool,
+}
+
+impl LayoutShapeKey {
+    fn from_state(config: &AppConfig, snap: &SystemSnapshot) -> Self {
+        Self {
+            show_per_core: config.show_per_core,
+            font_choice: config.font_choice,
+            font_size_bits: config.font_size.to_bits(),
+            num_cores: snap.cpu_cores_pct.len(),
+            num_gpus: snap.gpus.len(),
+            num_zrams: snap.zrams.len(),
+            has_swap: snap.mem.swap_total_mb > 0,
+        }
+    }
+}
+
 struct MonitorWindowApp {
     state: Arc<GuiWorkerState>,
     config: AppConfig,
-    did_initial_fit: bool,
+    initial_fit_frames: u8,
+    last_layout_key: Option<LayoutShapeKey>,
 }
 
 impl MonitorWindowApp {
@@ -955,9 +981,22 @@ impl MonitorWindowApp {
         Self {
             state,
             config,
-            did_initial_fit: false,
+            initial_fit_frames: 0,
+            last_layout_key: None,
         }
     }
+}
+
+fn per_core_grid_metrics(config: &AppConfig) -> (usize, f32, f32) {
+    let scale = config.font_size / 13.0;
+    let mono_boost = if config.font_choice == FontChoice::Mono {
+        1.15
+    } else {
+        1.0
+    };
+    let cols: usize = 3;
+    let cell_w = 136.0 * scale * mono_boost;
+    (cols, cell_w, mono_boost)
 }
 
 fn render_monitor_contents(
@@ -972,19 +1011,7 @@ fn render_monitor_contents(
 ) -> Option<[f32; 2]> {
     let mut fit_target = None;
     let bar_height = config.font_size + 6.0;
-
-    let scale = config.font_size / 13.0;
-    let mono_boost = if config.font_choice == FontChoice::Mono {
-        1.15
-    } else {
-        1.0
-    };
-    let cols: usize = if snap.cpu_cores_mhz.is_empty() { 4 } else { 3 };
-    let cell_w = if snap.cpu_cores_mhz.is_empty() {
-        92.0 * scale * mono_boost
-    } else {
-        136.0 * scale * mono_boost
-    };
+    let (cols, cell_w, _) = per_core_grid_metrics(config);
 
     // --- TOP CONTROL BAR ---
     ui.horizontal(|ui| {
@@ -1079,7 +1106,7 @@ fn render_monitor_contents(
             .on_hover_text("Compute fitted size for current layout")
             .clicked()
         {
-            fit_target = Some(measure_viewport_size(config, snap));
+            fit_target = Some(measure_viewport_size(config, snap, ctx.pixels_per_point()));
         }
 
         if ui.button("Hide").clicked() {
@@ -1309,7 +1336,7 @@ fn render_monitor_contents(
     fit_target
 }
 
-fn measure_viewport_size(config: &AppConfig, snap: &SystemSnapshot) -> [f32; 2] {
+fn measure_viewport_size(config: &AppConfig, snap: &SystemSnapshot, real_ppp: f32) -> [f32; 2] {
     let ctx = egui::Context::default();
     ctx.set_visuals(egui::Visuals::dark());
     setup_system_fonts(&ctx);
@@ -1327,17 +1354,7 @@ fn measure_viewport_size(config: &AppConfig, snap: &SystemSnapshot) -> [f32; 2] 
     };
 
     let scale = config.font_size / 13.0;
-    let mono_boost = if config.font_choice == FontChoice::Mono {
-        1.15
-    } else {
-        1.0
-    };
-    let cols: usize = if snap.cpu_cores_mhz.is_empty() { 4 } else { 3 };
-    let cell_w = if snap.cpu_cores_mhz.is_empty() {
-        92.0 * scale * mono_boost
-    } else {
-        136.0 * scale * mono_boost
-    };
+    let (cols, cell_w, mono_boost) = per_core_grid_metrics(config);
     let grid_w = if config.show_per_core && !snap.cpu_cores_pct.is_empty() {
         (cell_w * cols as f32) + (6.0 * (cols.saturating_sub(1) as f32))
     } else {
@@ -1429,7 +1446,7 @@ fn measure_viewport_size(config: &AppConfig, snap: &SystemSnapshot) -> [f32; 2] 
     );
 
     let panel_frame = egui::Frame::central_panel(&ctx.style());
-    let ppp = ctx.pixels_per_point().max(1.0);
+    let ppp = real_ppp.max(1.0);
     let card_w = target_bar_w + 24.0;
     let raw_w =
         top_bar_width.max(card_w) + panel_frame.inner_margin.left + panel_frame.inner_margin.right;
@@ -1562,12 +1579,29 @@ impl eframe::App for MonitorWindowApp {
 
         let mut cur_interval = self.state.interval_ms.load(Ordering::Relaxed);
         let mut config_dirty = false;
-        let mut fit_target = if !self.did_initial_fit {
-            self.did_initial_fit = true;
-            Some(measure_viewport_size(&self.config, &snap))
-        } else {
-            None
-        };
+        let mut fit_target = None;
+
+        let layout_key = LayoutShapeKey::from_state(&self.config, &snap);
+        if self.initial_fit_frames < 4 {
+            self.initial_fit_frames += 1;
+            if self.initial_fit_frames >= 3 {
+                self.last_layout_key = Some(layout_key);
+                fit_target = Some(measure_viewport_size(
+                    &self.config,
+                    &snap,
+                    ctx.pixels_per_point(),
+                ));
+            } else {
+                ctx.request_repaint();
+            }
+        } else if self.last_layout_key != Some(layout_key) {
+            self.last_layout_key = Some(layout_key);
+            fit_target = Some(measure_viewport_size(
+                &self.config,
+                &snap,
+                ctx.pixels_per_point(),
+            ));
+        }
 
         egui::CentralPanel::default().show(ctx, |ui| {
             let bar_w = (ui.available_width() - 16.0).max(200.0);
@@ -1600,7 +1634,7 @@ impl eframe::App for MonitorWindowApp {
     }
 }
 
-fn run_gui_worker(piped_mode: bool, window_seq: u64) -> anyhow::Result<()> {
+fn run_gui_worker(piped_mode: bool, _window_seq: u64) -> anyhow::Result<()> {
     let config = AppConfig::load();
 
     let initial_snapshot = if piped_mode {
@@ -1616,7 +1650,7 @@ fn run_gui_worker(piped_mode: bool, window_seq: u64) -> anyhow::Result<()> {
         snap
     };
 
-    let initial_size = measure_viewport_size(&config, &initial_snapshot);
+    let initial_size = measure_viewport_size(&config, &initial_snapshot, 1.0);
     let initial_digest = VisualDigest::from_snapshot(&initial_snapshot);
     let state = Arc::new(GuiWorkerState {
         snapshot: Mutex::new(initial_snapshot),
@@ -1679,11 +1713,10 @@ fn run_gui_worker(piped_mode: bool, window_seq: u64) -> anyhow::Result<()> {
         });
     }
 
-    let app_id = format!("org.kde.rustmon.w{window_seq}");
     let native_options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title("KDE Rust Hardware Monitor")
-            .with_app_id(app_id)
+            .with_app_id("org.kde.rustmon")
             .with_resizable(true)
             .with_inner_size(initial_size)
             .with_min_inner_size([260.0, 140.0]),
